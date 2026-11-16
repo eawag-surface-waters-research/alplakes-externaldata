@@ -516,15 +516,21 @@ def icon_members_field(name, read, previous, lead):
     return next(iter(read.values())), None
 
 
-def process_icon_members(folder, ref_time, output, grid, lat, lon, leads, members, statistics, outputs, source, history, log):
-    """Writes the product one variable at a time, as a chunk spans every lead time, renaming it only once every message has passed the checks."""
+def process_icon_members(folder, ref_time, output, grid, lat, lon, leads, members, statistics, outputs, source, history, log,
+                         cells_per_write=128 * 64):
+    """Writes the product one variable at a time, as a chunk spans every lead time, renaming it only once every message has passed the checks.
+
+    A whole variable is several GB, so it is staged in a memory-mapped file in folder and written to the netCDF in blocks
+    of cells_per_write cells (a multiple of the chunk size along cell), keeping the memory use to a few hundred MB."""
     sources = {"T_2M": ["T_2M"], "U": ["U_10M"], "V": ["V_10M"], "CLCT": ["CLCT"], "PMSL": ["PMSL"], "RELHUM_2M": ["T_2M", "TD_2M"],
                "GLOB": ["ASWDIR_S", "ASWDIFD_S"], "TOT_PREC": ["TOT_PREC"]}
     fill_value = np.finfo("f4").min
     part = output + ".part"
+    buffer = os.path.join(folder, "icon_members_buffer.f4")
     dataset = create_icon_members_netcdf(part, ref_time, lat, lon, leads, members, outputs, source, history)
+    values = None
     try:
-        values = np.empty((len(leads), len(members), len(lat)), dtype="f4")
+        values = np.memmap(buffer, dtype="f4", mode="w+", shape=(len(leads), len(members), len(lat)))
         for name in outputs:
             previous = None
             for index, lead in enumerate(leads):
@@ -532,12 +538,19 @@ def process_icon_members(folder, ref_time, output, grid, lat, lon, leads, member
                         for v in sources[name]}
                 field, previous = icon_members_field(name, read, previous, lead)
                 values[index] = np.where(np.isnan(field), fill_value, field).astype("f4")
-            dataset[name][:] = values
+            values.flush()
+            for start in range(0, len(lat), cells_per_write):
+                end = min(start + cells_per_write, len(lat))
+                dataset[name][:, :, start:end] = np.asarray(values[:, :, start:end])
             log.info("Processed {}".format(name), indent=1)
     except Exception:
         dataset.close()
         os.remove(part)
         raise
+    finally:
+        del values
+        if os.path.exists(buffer):
+            os.remove(buffer)
     dataset.close()
     os.replace(part, output)
 
