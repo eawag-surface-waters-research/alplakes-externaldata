@@ -19,6 +19,9 @@ def geosphere_meteodata(data_folder):
     3. Edit last_updated to an old date
     4. Upload data to API
     5. Edit FastAPI list of stations
+
+    Optional "source" is the GeoSphere id to download from, when it differs from the id the data is stored under
+    (e.g. the group id of a site whose sensor has been replaced).
     """
 
     stations = [
@@ -37,7 +40,7 @@ def geosphere_meteodata(data_folder):
         {"id": "4515", "parameters": ["cglo", "dd", "p", "rf", "rr", "tl", "ffam"], "start": "2008-06-25T00:00"},
         {"id": "9406", "parameters": ["cglo", "dd", "p", "rf", "rr", "tl", "ffam"], "start": "2008-09-30T00:00"},
         {"id": "9016", "parameters": ["cglo", "dd", "p", "rf", "rr", "tl", "ffam"], "start": "1994-05-25T00:00"},
-        {"id": "8806", "parameters": ["cglo", "dd", "p", "rf", "rr", "tl", "ffam"], "start": "2016-10-05T00:00"}
+        {"id": "8806", "source": "151", "parameters": ["cglo", "dd", "p", "rf", "rr", "tl", "ffam"], "start": "2016-10-05T00:00"}  # Achenkirch: 8806 closed 2026-12-01, replaced by 8808, 151 is the site group id
     ]
     failed = []
 
@@ -55,10 +58,15 @@ def geosphere_meteodata(data_folder):
 
     for station in stations:
         log.info("Downloading data for station {}".format(station["id"]))
-        start_date = max(last_update, datetime.fromisoformat(station["start"]))
+        last_saved = last_saved_time(os.path.join(parent, station["id"]))
+        if last_saved is not None and last_saved < last_update:
+            log.info("Last saved data is from {}, downloading from there.".format(last_saved), indent=1)
+            start_date = max(last_saved, datetime.fromisoformat(station["start"]))
+        else:
+            start_date = max(last_update, datetime.fromisoformat(station["start"]))
         for chunk in split_date_range(start_date, current_date, 1, unit="years"):
             log.info("Accessing data from {} to {}".format(chunk[0], chunk[1]), indent=1)
-            u = url.format("&".join(["parameters={}".format(p) for p in station["parameters"]]), chunk[0].isoformat(), chunk[1].isoformat(), station["id"])
+            u = url.format("&".join(["parameters={}".format(p) for p in station["parameters"]]), chunk[0].isoformat(), chunk[1].isoformat(), station.get("source", station["id"]))
             response = requests.get(u)
             if response.status_code == 200:
                 try:
@@ -69,6 +77,9 @@ def geosphere_meteodata(data_folder):
                     df = pd.DataFrame(dict)
                     df['time'] = pd.to_datetime(df['time'])
                     df = df.dropna(how='all', subset=df.columns.difference(['time']))
+                    if df.empty:
+                        log.warning("No measurements available for this period, skipping.", indent=1)
+                        continue
                     for year in range(df['time'].min().year, df['time'].max().year + 1):
                         station_year_file = os.path.join(parent, station["id"], "{}.csv".format(year))
                         station_year_data = df[df['time'].dt.year == year]
@@ -83,12 +94,12 @@ def geosphere_meteodata(data_folder):
                             combined = combined.drop_duplicates(subset=['time'], keep='last')
                             combined = combined.sort_values(by='time')
                             combined.to_csv(station_year_file, index=False)
-                except:
-                    log.info("FAILED", indent=1)
+                except Exception as e:
+                    log.error("FAILED to process data", repr(e), indent=1)
                     if station["id"] not in failed:
                         failed.append(station["id"])
             else:
-                log.info("FAILED", indent=1)
+                log.info("FAILED with status {}: {}".format(response.status_code, response.text[:500]), indent=1)
                 if station["id"] not in failed:
                     failed.append(station["id"])
 
@@ -96,3 +107,11 @@ def geosphere_meteodata(data_folder):
         raise ValueError("Failed to download at least one time period from: {}".format(", ".join(failed)))
 
 
+def last_saved_time(folder):
+    """Return the latest timestamp (naive UTC) saved for a station, or None if it has no data."""
+    years = [int(f[:-4]) for f in os.listdir(folder) if f[:-4].isdigit() and f.endswith(".csv")] if os.path.isdir(folder) else []
+    for year in sorted(years, reverse=True):
+        times = pd.to_datetime(pd.read_csv(os.path.join(folder, "{}.csv".format(year)), usecols=["time"])["time"], utc=True)
+        if len(times) > 0:
+            return times.max().tz_convert(None).to_pydatetime()
+    return None
